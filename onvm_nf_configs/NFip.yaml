@@ -1,5 +1,6 @@
 # IP Address: Service ID
 NFIPMap:
+  n3iwf: 192.168.2.2
   nrf: 127.0.0.10
   amf: 127.0.0.1
   ausf: 127.0.0.9

@@ -3,11 +3,13 @@ info:
   description: N3IWF initial local configuration
 
 configuration:
-  # Same-host N2: NGAP/SCTP/IPv4 over the existing ONVM memory domain.
+  # Same-host N2: NGAP/SCTP/IPv4 over X-IO in the ONVM memory domain.
   # Start AMF before N3IWF. No automatic transport fallback.
   n2Transport: sctp-shm
   n2SharedMemory:
-    name: N2_SCTP
+    name: N2_XIO
+    link: xio
+    peerServiceID: 11
     localIPs: [192.168.2.2]
     peerIPs: [192.168.1.2]
     port: 38412

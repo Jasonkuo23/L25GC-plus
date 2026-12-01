@@ -1,0 +1,12 @@
+{
+    "dpdk": {
+        "corelist": "15",
+        "memory_channels": 3,
+        "portmask": 3
+    },
+    "onvm": {
+        "output": "stdout",
+        "serviceid": 15,
+        "instanceid": 15
+    }
+}

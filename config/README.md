@@ -21,6 +21,7 @@ Each file corresponds to a specific NF or subsystem:
 | `ausfcfg.yaml` | Configuration for the Authentication Server Function (AUSF) |
 | `chfcfg.yaml` | Configuration for the Charging Function (CHF), if implemented |
 | `n3iwfcfg.yaml` | Configuration for the N3IWF (Non-3GPP Interworking Function) |
+| `n2-xio.example.yaml` | Same-host N2 configuration snippets for AMF and N3IWF |
 | `n3iwfcfg.test.yaml` | Test version of the N3IWF config |
 | `nefcfg.yaml` | Configuration for the Network Exposure Function (NEF) |
 | `nrfcfg.yaml` | Configuration for the Network Repository Function (NRF) |
@@ -38,6 +39,10 @@ Each file corresponds to a specific NF or subsystem:
 | `webuicfg.yaml` | Configuration for the WebUI or frontend service |
 
 ---
+
+The default AMF and N3IWF configurations carry N2 over X-IO. Start AMF
+before N3IWF, and launch N3IWF with `scripts/run/run_n3iwf_cp_xio.sh`.
+See [N2 SCTP over X-IO](../lib/n2-transport/XIO.md) for startup and upgrade details.
 
 ## Testing Configs
 

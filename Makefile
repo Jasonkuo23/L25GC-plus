@@ -6,6 +6,7 @@ OPENAPI_OVERLAY = $(C_BUILD_PATH)/openapi-oauth-overlay.json
 N2_TRANSPORT_PATH = lib/n2-transport
 N2_SCTP_LIB = $(C_BUILD_PATH)/n2-usrsctp/install/lib/libusrsctp.a
 N2_TRANSPORT_FILES = $(wildcard $(N2_TRANSPORT_PATH)/*.go $(N2_TRANSPORT_PATH)/*.c $(N2_TRANSPORT_PATH)/*.h $(N2_TRANSPORT_PATH)/go.mod)
+XIO_FILES = $(wildcard $(GO_SRC_PATH)/xio/*.go $(GO_SRC_PATH)/xio/*.c $(GO_SRC_PATH)/xio/*.h $(GO_SRC_PATH)/xio/go.mod)
 
 NF = $(GO_NF)
 GO_NF = amf ausf nrf nssf pcf smf udm udr chf n3iwf
@@ -46,7 +47,7 @@ $(OPENAPI_OVERLAY): patches/openapi/oauth/get_token_context.go patches/net/http2
 $(addprefix $(GO_BIN_PATH)/,$(PATCHED_GO_NF)): $(OPENAPI_OVERLAY)
 
 $(GO_BIN_PATH)/amf $(GO_BIN_PATH)/n3iwf: export CGO_CFLAGS_ALLOW = -mrtm
-$(GO_BIN_PATH)/amf $(GO_BIN_PATH)/n3iwf: $(N2_TRANSPORT_FILES) $(N2_SCTP_LIB)
+$(GO_BIN_PATH)/amf $(GO_BIN_PATH)/n3iwf: $(N2_TRANSPORT_FILES) $(N2_SCTP_LIB) $(XIO_FILES)
 $(GO_BIN_PATH)/amf: $(shell find $(GO_SRC_PATH)/amf -name '*.go' ! -name '*_test.go') $(GO_SRC_PATH)/amf/go.mod $(GO_SRC_PATH)/amf/go.sum
 $(GO_BIN_PATH)/n3iwf: $(shell find $(GO_SRC_PATH)/n3iwf -name '*.go' ! -name '*_test.go') $(GO_SRC_PATH)/n3iwf/go.mod $(GO_SRC_PATH)/n3iwf/go.sum
 $(GO_BIN_PATH)/n3iwf: $(wildcard $(GO_SRC_PATH)/n3iwf-up-client/*.go $(GO_SRC_PATH)/n3iwf-up-client/*.c $(GO_SRC_PATH)/n3iwf-up-client/*.h $(GO_SRC_PATH)/n3iwf-up-client/go.mod)

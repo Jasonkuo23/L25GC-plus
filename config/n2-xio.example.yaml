@@ -1,0 +1,26 @@
+# Merge each n2Transport/n2SharedMemory block into the corresponding NF's
+# configuration. This is a pair of snippets, not a complete NF config file.
+# AMF uses ONVM service 11; N3IWF-CP uses the new service/instance 15.
+amf:
+  n2Transport: sctp-shm
+  n2SharedMemory:
+    name: N2_XIO
+    link: xio
+    peerServiceID: 15
+    localIPs: [192.168.1.2]
+    peerIPs: [192.168.2.2]
+    port: 38412
+    dscp: 0
+    writeTimeout: 5s
+
+n3iwf:
+  n2Transport: sctp-shm
+  n2SharedMemory:
+    name: N2_XIO
+    link: xio
+    peerServiceID: 11
+    localIPs: [192.168.2.2]
+    peerIPs: [192.168.1.2]
+    port: 38412
+    dscp: 0
+    writeTimeout: 5s
