@@ -27,6 +27,7 @@ struct n3dp_server {
 };
 
 int n3dp_eal_init(int argc, char **argv);
+int n3dp_eal_reuse_secondary(void);
 int n3dp_server_open(struct n3dp_server *server, const char *name);
 void n3dp_server_close(struct n3dp_server *server);
 /* Returns 1 when maintenance may have released client leases. */

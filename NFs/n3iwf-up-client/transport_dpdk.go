@@ -25,6 +25,8 @@ const DefaultControlName = "N3DP_CTRL"
 // EALArgs must use a distinct lcore and the primary's file-prefix/memory flags.
 // The process is always a secondary; initialization runs once per process.
 type Options struct {
+	// ReuseEAL requires an existing secondary initialized by the X-IO runtime.
+	ReuseEAL    bool
 	ControlName string
 	EALArgs     []string
 	// Trace receives operation RTTs, including queue wait and ACK, without keys.
@@ -87,11 +89,21 @@ type packetTransport interface {
 
 type dpdkTransport struct{ client *C.struct_n3dp_client }
 
+func prepareEAL(opts Options) error {
+	if opts.ReuseEAL {
+		if rc := C.n3dp_eal_reuse_secondary(); rc != 0 {
+			return fmt.Errorf("reuse X-IO DPDK secondary: %w", syscall.Errno(-rc))
+		}
+		return nil
+	}
+	return initEAL(opts.EALArgs)
+}
+
 func openDPDK(opts Options) (packetTransport, error) {
 	if opts.ControlName == "" || len(opts.ControlName) > 20 {
 		return nil, fmt.Errorf("DPDK control name must contain 1..20 characters")
 	}
-	if err := initEAL(opts.EALArgs); err != nil {
+	if err := prepareEAL(opts); err != nil {
 		return nil, err
 	}
 	name := C.CString(opts.ControlName)

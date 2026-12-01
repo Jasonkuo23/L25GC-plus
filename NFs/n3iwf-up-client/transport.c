@@ -70,6 +70,11 @@ static int owner_alive(uint64_t owner)
     return errno != ESRCH;
 }
 
+int n3dp_eal_reuse_secondary(void)
+{
+    return rte_eal_process_type() == RTE_PROC_SECONDARY ? 0 : -ENODEV;
+}
+
 int n3dp_eal_init(int argc, char **argv)
 {
     cpu_set_t affinity;
