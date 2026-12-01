@@ -2,42 +2,35 @@
 #include "bridge.h"
 #include <arpa/inet.h>
 #include <errno.h>
-#include <limits.h>
-#include <linux/futex.h>
-#include <pthread.h>
-#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/syscall.h>
-#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 #include <usrsctp.h>
 #include <rte_eal.h>
 #include <rte_errno.h>
 #include <rte_memzone.h>
-#include <rte_ring_elem.h>
+#include <rte_memory.h>
+#define XIO_PACKETIO_OPTIONAL
+#include "../../NFs/xio/packetio.h"
 
 #define N2_MAGIC 0x4e325331U
-#define N2_VERSION 2U
+#define N2_VERSION 4U
 #define N2_CLOSED (UINT64_C(1) << 63)
 #define N2_MTU 1500U
-#define N2_CAPACITY 256U
 #define N2_MAX_PDU (256U * 1024U)
 
-/* Copy packets into the ring itself: no outstanding pool objects on crash. */
-struct n2_packet { uint32_t length; uint8_t data[N2_MTU]; };
+/* Coordinate endpoint lifetime. X-IO owns packet delivery. */
 struct n2_shared {
     uint32_t magic, version;
     uint64_t epoch, owner[2], startup_lock;
     uint32_t ready;
-    uint32_t wake[2], sleeping[2];
-    struct rte_ring *ring[2]; /* ring[i] is consumed by endpoint i */
 };
 struct n2_endpoint {
     struct n2_shared *shared;
+    struct xio_sctp_endpoint *xio;
     uint64_t epoch, owner, peer_owner, last_tick, last_liveness;
     uint32_t local[4], peer[4];
     unsigned nlocal, npeer, side;
@@ -47,10 +40,8 @@ struct n2_endpoint {
     int closed;
 };
 /* One N2 endpoint per NF process; all stack calls serialized by Go's mutex.
- * EAL belongs to ONVM/N3DP and is never initialized or destroyed here. */
+ * EAL belongs to X-IO/ONVM and is never initialized or destroyed here. */
 static struct n2_endpoint *endpoint;
-static unsigned drop_data;
-static FILE *capture;
 extern int l25_sctp_register_ipv4(uint32_t);
 extern void l25_sctp_iterator_poll(void);
 extern void l25_sctp_input(const void *, size_t);
@@ -74,39 +65,19 @@ static uint16_t checksum(const uint8_t *p) {
     while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
     return (uint16_t)~sum;
 }
-static void signal_side(struct n2_shared *s, unsigned side) {
-    __atomic_add_fetch(&s->wake[side], 1, __ATOMIC_RELEASE);
-    if (__atomic_load_n(&s->sleeping[side], __ATOMIC_SEQ_CST))
-        syscall(SYS_futex, &s->wake[side], FUTEX_WAKE, 1, NULL, NULL, 0);
+void n2_wake(struct n2_endpoint *ep) {
+    xio_sctp_wake(ep->xio);
 }
-void n2_wake(struct n2_endpoint *ep) { signal_side(ep->shared, ep->side); }
 void n2_wait(struct n2_endpoint *ep, unsigned us) {
-    struct n2_shared *s = ep->shared;
-    unsigned i = ep->side;
-    uint32_t seq = __atomic_load_n(&s->wake[i], __ATOMIC_ACQUIRE);
-    __atomic_store_n(&s->sleeping[i], 1, __ATOMIC_SEQ_CST);
-    if (rte_ring_empty(s->ring[i])) {
-        struct timespec t = { .tv_sec = 0, .tv_nsec = (long)us * 1000 };
-        syscall(SYS_futex, &s->wake[i], FUTEX_WAIT, seq, &t, NULL, 0);
-    }
-    __atomic_store_n(&s->sleeping[i], 0, __ATOMIC_SEQ_CST);
+    xio_sctp_wait(ep->xio, us);
 }
-int n2_trace(const char *path) {
-    uint32_t header[] = {0xa1b2c3d4, 0x00040002, 0, 0, 65535, 101}; /* DLT_RAW */
-    capture = fopen(path, "wbx");
-    if (!capture) return -errno;
-    if (fwrite(header, sizeof(header), 1, capture) != 1) return -EIO;
-    return 0;
-}
-void n2_test_drop_data(unsigned count) { drop_data = count; }
 int l25_n2_ip_output(const void *data, size_t length) {
     struct n2_endpoint *ep = endpoint;
-    struct n2_packet packet = {0};
+    uint8_t p[N2_MTU];
     uint32_t src, dst;
     if (!ep || ep->closed) return ENETDOWN;
-    if (length < 36 || length > N2_MTU) return EMSGSIZE;
-    memcpy(packet.data, data, length);
-    uint8_t *p = packet.data;
+    if (length < 36 || length > sizeof(p)) return EMSGSIZE;
+    memcpy(p, data, length);
     memcpy(&src, p+12, 4); memcpy(&dst, p+16, 4);
     if (p[0] != 0x45 || p[9] != 132 ||
         !contains(ep->local, ep->nlocal, src) || !contains(ep->peer, ep->npeer, dst)) return EHOSTUNREACH;
@@ -114,17 +85,8 @@ int l25_n2_ip_output(const void *data, size_t length) {
     p[10] = p[11] = 0;
     uint16_t sum = checksum(p);
     p[10] = sum >> 8; p[11] = sum & 255;
-    packet.length = (uint32_t)length;
-    if (capture) {
-        struct timeval t; gettimeofday(&t, NULL);
-        uint32_t hdr[] = {(uint32_t)t.tv_sec, (uint32_t)t.tv_usec, (uint32_t)length, (uint32_t)length};
-        fwrite(hdr, sizeof(hdr), 1, capture); fwrite(p, length, 1, capture); fflush(capture);
-    }
-    /* Fixture-only loss injection; SCTP, not the memory link, retransmits. */
-    if (drop_data && p[32] == 0) { drop_data--; return 0; }
-    if (rte_ring_enqueue_elem(ep->shared->ring[1-ep->side], &packet, sizeof(packet)) != 0) return ENOBUFS;
-    signal_side(ep->shared, 1-ep->side);
-    return 0;
+    int rc = xio_sctp_send(ep->xio, p, length);
+    return rc < 0 ? -rc : 0;
 }
 
 static int set_option(struct socket *s, int level, int option, const void *value, socklen_t length) {
@@ -137,7 +99,7 @@ static struct socket *new_socket(struct n2_endpoint *ep) {
     if (!s) return NULL;
     int one = 1, buffer = 4 * 1024 * 1024;
     uint32_t partial = N2_MAX_PDU + 1;
-    struct sctp_initmsg init = {.sinit_num_ostreams=2, .sinit_max_instreams=16, .sinit_max_attempts=4};
+    struct sctp_initmsg init = {.sinit_num_ostreams=2, .sinit_max_instreams=2, .sinit_max_attempts=4};
     struct sctp_event ev = {.se_assoc_id=SCTP_ALL_ASSOC, .se_on=1};
     struct sctp_paddrparams path = {0};
     path.spp_address.ss_family = AF_INET;
@@ -169,10 +131,16 @@ fail: {
         usrsctp_close(s); errno = saved; return NULL;
     }
 }
-int n2_open(const char *name, int server, const uint32_t *local, unsigned nlocal,
+int n2_open_xio(const char *name, int server, const uint32_t *local, unsigned nlocal,
             const uint32_t *peer, unsigned npeer, uint16_t port, uint8_t dscp,
-            struct n2_endpoint **out) {
-    if (endpoint || !name || strlen(name)>16 || !*name || !nlocal || nlocal>4 || !npeer || npeer>4 || !port || dscp>63) return -EINVAL;
+            uint16_t peer_service, struct n2_endpoint **out) {
+    if (endpoint || !name || strlen(name)>16 || !*name || !local || !peer || !out ||
+        !nlocal || nlocal>4 || !npeer || npeer>4 || !port || dscp>63 ||
+        !peer_service || peer_service>=32) return -EINVAL;
+    if (!xio_sctp_runtime_ready || !xio_sctp_open ||
+        !xio_sctp_send || !xio_sctp_receive || !xio_sctp_wait ||
+        !xio_sctp_wake || !xio_sctp_close) return -ENOTSUP;
+    if (!xio_sctp_runtime_ready()) return -ENODEV;
     if (rte_eal_process_type() != RTE_PROC_SECONDARY && rte_eal_process_type() != RTE_PROC_PRIMARY) return -ENODEV;
     const struct rte_memzone *mz = rte_memzone_lookup(name);
     if (!mz && server) {
@@ -180,11 +148,6 @@ int n2_open(const char *name, int server, const uint32_t *local, unsigned nlocal
         if (!mz) return -rte_errno;
         struct n2_shared *s = mz->addr;
         memset(s, 0, sizeof(*s)); s->version=N2_VERSION;
-        for (unsigned i=0; i<2; i++) {
-            char ring_name[32]; snprintf(ring_name,sizeof(ring_name),"%s_%u",name,i);
-            s->ring[i]=rte_ring_create_elem(ring_name,sizeof(struct n2_packet),N2_CAPACITY,SOCKET_ID_ANY,RING_F_SP_ENQ|RING_F_SC_DEQ);
-            if (!s->ring[i]) return -rte_errno;
-        }
         __atomic_store_n(&s->magic,N2_MAGIC,__ATOMIC_RELEASE);
     }
     if (!mz) return -ENOENT;
@@ -202,7 +165,6 @@ int n2_open(const char *name, int server, const uint32_t *local, unsigned nlocal
         else {
             __atomic_store_n(&s->ready,0,__ATOMIC_RELEASE);
             __atomic_store_n(&s->owner[0],owner,__ATOMIC_RELEASE);
-            rte_ring_reset(s->ring[0]); rte_ring_reset(s->ring[1]);
             __atomic_store_n(&s->owner[1],0,__ATOMIC_RELEASE);
             __atomic_add_fetch(&s->epoch,1,__ATOMIC_RELEASE);
         }
@@ -219,6 +181,8 @@ int n2_open(const char *name, int server, const uint32_t *local, unsigned nlocal
     ep->port=port; ep->dscp=dscp; ep->nlocal=nlocal; ep->npeer=npeer;
     memcpy(ep->local,local,nlocal*4); memcpy(ep->peer,peer,npeer*4);
     ep->last_tick=now_ms(); endpoint=ep;
+    int rc=xio_sctp_open(peer_service, local, nlocal, peer, npeer, port, &ep->xio);
+    if (rc<0) { n2_close(ep); return rc; }
     usrsctp_init_nothreads(0,NULL,NULL);
     usrsctp_sysctl_set_sctp_ecn_enable(0);
     usrsctp_sysctl_set_sctp_no_csum_on_loopback(0);
@@ -228,7 +192,7 @@ int n2_open(const char *name, int server, const uint32_t *local, unsigned nlocal
         if (!ep->listener || usrsctp_listen(ep->listener,16)) { int e=errno; n2_close(ep); return -e; }
     }
     if (server) __atomic_store_n(&s->ready,1,__ATOMIC_RELEASE);
-    *out=ep; signal_side(s,1-side); return 0;
+    *out=ep; return 0;
 }
 int n2_poll(struct n2_endpoint *ep) {
     if (ep->closed) return -EBADF;
@@ -242,15 +206,20 @@ int n2_poll(struct n2_endpoint *ep) {
         if (peer && !alive(peer)) return -ECONNRESET;
     }
     unsigned count=0;
-    struct n2_packet packet;
-    while (count<64 && !rte_ring_dequeue_elem(ep->shared->ring[ep->side],&packet,sizeof(packet))) {
+    uint8_t p[N2_MTU];
+    while (count<64) {
+        int rc=xio_sctp_receive(ep->xio,p,sizeof(p));
+        if (rc==-EAGAIN) break;
+        if (rc<0) return rc;
         count++;
-        uint8_t *p=packet.data; uint32_t src,dst;
+        size_t length=(size_t)rc;
+        if (length<36 || length>sizeof(p)) continue;
+        uint32_t src,dst;
         memcpy(&src,p+12,4); memcpy(&dst,p+16,4);
-        if (packet.length<36 || packet.length>N2_MTU || p[0]!=0x45 || p[9]!=132 ||
-            ((unsigned)p[2]<<8 | p[3])!=packet.length || checksum(p)!=0 ||
+        if (p[0]!=0x45 || p[9]!=132 ||
+            ((unsigned)p[2]<<8 | p[3])!=length || checksum(p)!=0 ||
             (p[6]&0x3f) || p[7] || !contains(ep->local,ep->nlocal,dst) || !contains(ep->peer,ep->npeer,src)) continue;
-        l25_sctp_input(p,packet.length);
+        l25_sctp_input(p,length);
     }
     if (now>ep->last_tick) {
         uint64_t elapsed=now-ep->last_tick;
@@ -324,15 +293,8 @@ void n2_close(struct n2_endpoint *ep) {
     if (!ep || ep->closed) return;
     if (ep->listener) { usrsctp_close(ep->listener); ep->listener=NULL; }
     ep->closed=1;
+    if (ep->xio) { xio_sctp_close(ep->xio); ep->xio=NULL; }
     __atomic_store_n(&ep->shared->owner[ep->side],ep->owner|N2_CLOSED,__ATOMIC_RELEASE);
-    signal_side(ep->shared,1-ep->side); signal_side(ep->shared,ep->side);
     /* Keep tiny local handle and primary-owned shared objects alive. This
      * process-lifetime stack cannot reopen after Close; restart both peers. */
-    if (capture) { fclose(capture); capture=NULL; }
-}
-int n2_fixture_eal(int argc,char **argv) {
-    cpu_set_t mask; pthread_getaffinity_np(pthread_self(),sizeof(mask),&mask);
-    int rc=rte_eal_init(argc,argv);
-    pthread_setaffinity_np(pthread_self(),sizeof(mask),&mask);
-    return rc<0?-rte_errno:0;
 }

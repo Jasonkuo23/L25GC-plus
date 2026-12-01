@@ -1,5 +1,5 @@
-// Package n2transport carries native SCTP/IPv4 over a same-host DPDK link.
-// SCTP processing is supplied by pinned usrsctp, not emulated by ring metadata.
+// Package n2transport carries native SCTP/IPv4 over same-host X-IO packet I/O.
+// The pinned usrsctp stack handles SCTP processing.
 package n2transport
 
 /*
@@ -13,7 +13,6 @@ import "C"
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -31,21 +30,30 @@ const MaxPDU = 256 * 1024
 
 var openMu sync.Mutex
 
-// Config has no EAL arguments: the caller must initialize its existing EAL
-// once, before Open. One endpoint/association per NF process is supported.
+// Config describes an N2 endpoint on the caller's initialized X-IO runtime.
+// One endpoint/association per NF process is supported.
 type Config struct {
-	Name         string        `yaml:"name" valid:"-"`
-	LocalIPs     []string      `yaml:"localIPs" valid:"-"`
-	PeerIPs      []string      `yaml:"peerIPs" valid:"-"`
-	Port         uint16        `yaml:"port" valid:"-"`
-	DSCP         uint8         `yaml:"dscp" valid:"-"`
-	WriteTimeout time.Duration `yaml:"writeTimeout,omitempty" valid:"-"`
+	Name string `yaml:"name" valid:"-"`
+	// Link may be omitted. Explicit "xio" is accepted for existing configs.
+	Link          string        `yaml:"link,omitempty" valid:"-"`
+	PeerServiceID uint16        `yaml:"peerServiceID" valid:"-"`
+	LocalIPs      []string      `yaml:"localIPs" valid:"-"`
+	PeerIPs       []string      `yaml:"peerIPs" valid:"-"`
+	Port          uint16        `yaml:"port" valid:"-"`
+	DSCP          uint8         `yaml:"dscp" valid:"-"`
+	WriteTimeout  time.Duration `yaml:"writeTimeout,omitempty" valid:"-"`
 	// Classify decodes NGAP with the caller's pinned library and returns true
 	// for UE-associated signalling. Stream 0 is non-UE, stream 1 is UE.
 	Classify func([]byte) (bool, error) `yaml:"-" valid:"-"`
 }
 
 func (cfg Config) Validate() error {
+	if cfg.Link != "" && cfg.Link != "xio" {
+		return fmt.Errorf("unsupported N2 link %q: sctp-shm requires X-IO", cfg.Link)
+	}
+	if cfg.PeerServiceID == 0 || cfg.PeerServiceID >= 32 {
+		return fmt.Errorf("N2 X-IO peerServiceID must be in 1..31")
+	}
 	if cfg.Name == "" || len(cfg.Name) > 16 || strings.ContainsAny(cfg.Name, "/\\ \t\r\n\x00") {
 		return fmt.Errorf("N2 name must contain 1..16 non-space characters without slashes")
 	}
@@ -131,6 +139,9 @@ type Endpoint struct {
 }
 
 func Open(cfg Config, server bool) (*Endpoint, error) {
+	if err := InitTrace(); err != nil {
+		return nil, err
+	}
 	openMu.Lock()
 	defer openMu.Unlock()
 	if err := cfg.Validate(); err != nil {
@@ -162,9 +173,11 @@ func Open(cfg Config, server bool) (*Endpoint, error) {
 	if server {
 		role = 1
 	}
-	rc := C.n2_open(name, C.int(role), &local[0], C.uint(len(cfg.LocalIPs)), &peer[0], C.uint(len(cfg.PeerIPs)), C.uint16_t(cfg.Port), C.uint8_t(cfg.DSCP), &ep.native)
+	rc := C.n2_open_xio(name, C.int(role), &local[0], C.uint(len(cfg.LocalIPs)),
+		&peer[0], C.uint(len(cfg.PeerIPs)), C.uint16_t(cfg.Port), C.uint8_t(cfg.DSCP),
+		C.uint16_t(cfg.PeerServiceID), &ep.native)
 	if rc != 0 {
-		return nil, fmt.Errorf("open N2 SCTP/IPv4 shared-memory endpoint: %w", syscall.Errno(-rc))
+		return nil, fmt.Errorf("open N2 SCTP/IPv4 endpoint over X-IO: %w", syscall.Errno(-rc))
 	}
 	go ep.pump()
 	return ep, nil
@@ -367,6 +380,7 @@ func (c *Conn) Read(b []byte) (int, error) {
 		}
 		var stream C.uint
 		rc := C.n2_recv(c.socket, unsafe.Pointer(&b[0]), C.size_t(len(b)), &stream)
+		end := MonotonicNS()
 		changed, deadline := ep.changed, c.readDeadline
 		ep.mu.Unlock()
 		if rc > 0 {
@@ -379,6 +393,7 @@ func (c *Conn) Read(b []byte) (int, error) {
 				c.Close()
 				return 0, fmt.Errorf("invalid NGAP PDU or SCTP stream: %v", err)
 			}
+			RecordN2("n2_rx", b[:int(rc)], uint16(stream), 0, end, nil)
 			return int(rc), nil
 		}
 		if rc == 0 {
@@ -409,6 +424,7 @@ func (c *Conn) Write(b []byte) (int, error) {
 		stream = 1
 	}
 	ep := c.ep
+	start := MonotonicNS()
 	limit := time.Now().Add(ep.cfg.WriteTimeout)
 	for {
 		ep.mu.Lock()
@@ -429,6 +445,7 @@ func (c *Conn) Write(b []byte) (int, error) {
 			return 0, os.ErrDeadlineExceeded
 		}
 		rc := C.n2_send(c.socket, unsafe.Pointer(&b[0]), C.size_t(len(b)), stream)
+		end := MonotonicNS()
 		changed := ep.changed
 		ep.mu.Unlock()
 		if rc >= 0 {
@@ -436,6 +453,7 @@ func (c *Conn) Write(b []byte) (int, error) {
 				c.Close()
 				return int(rc), io.ErrShortWrite
 			}
+			RecordN2("n2_tx", b, uint16(stream), start, end, nil)
 			return int(rc), nil
 		}
 		err := syscall.Errno(-rc)
@@ -491,35 +509,3 @@ func (c *Conn) SetWriteDeadline(t time.Time) error {
 	c.ep.signalLocked()
 	return nil
 }
-
-// InitializeFixtureEAL is ONLY for isolated tools. Production uses the EAL
-// already initialized by ONVM/XIO or N3DP. It never changes an existing EAL.
-func InitializeFixtureEAL(args []string) error {
-	argv := make([]*C.char, len(args))
-	for i, arg := range args {
-		argv[i] = C.CString(arg)
-		defer C.free(unsafe.Pointer(argv[i]))
-	}
-	if len(argv) == 0 {
-		return errors.New("empty fixture EAL args")
-	}
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	rc := C.n2_fixture_eal(C.int(len(argv)), &argv[0])
-	if rc != 0 {
-		return syscall.Errno(-rc)
-	}
-	return nil
-}
-
-// FixtureTrace writes raw IPv4 PCAP. Do not enable for production NAS traffic.
-func FixtureTrace(path string) error {
-	p := C.CString(path)
-	defer C.free(unsafe.Pointer(p))
-	rc := C.n2_trace(p)
-	if rc < 0 {
-		return syscall.Errno(-rc)
-	}
-	return nil
-}
-func FixtureDropData(count uint) { C.n2_test_drop_data(C.uint(count)) }
